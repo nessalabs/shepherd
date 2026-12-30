@@ -452,12 +452,11 @@ impl Watched {
         {
             return;
         }
-        let watched = self.clone();
+        // Made before the task, so a runtime that drops the task unrun re-arms it too.
+        let rearm = Rearm(self.clone());
         tokio::spawn(async move {
-            let rearm = Rearm(watched.clone());
-            watched.wait_for_exit().await;
-            watched.finish().await;
-            drop(rearm);
+            rearm.0.wait_for_exit().await;
+            rearm.0.finish().await;
         });
     }
 
