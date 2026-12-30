@@ -452,12 +452,11 @@ impl Watched {
         {
             return;
         }
-        let watched = self.clone();
+        // Made before the task, so a runtime that drops the task unrun re-arms it too.
+        let rearm = Rearm(self.clone());
         tokio::spawn(async move {
-            let rearm = Rearm(watched.clone());
-            watched.wait_for_exit().await;
-            watched.finish().await;
-            drop(rearm);
+            rearm.0.wait_for_exit().await;
+            rearm.0.finish().await;
         });
     }
 
@@ -475,12 +474,17 @@ impl Watched {
             }
         }
         #[cfg(target_vendor = "apple")]
-        if let Some(queue) = ExitQueue::register(self.os_pid) {
-            // The registration is by number: if that number is now someone else, the
-            // recorded instance is already gone.
-            if self.gone() || queue.exited().await {
-                return;
+        match ExitQueue::register(self.os_pid) {
+            Registered::Queue(queue) => {
+                // The registration is by number: if that number is now someone else, the
+                // recorded instance is already gone.
+                if self.gone() || queue.exited().await {
+                    return;
+                }
             }
+            // Polling could not tell: macOS reports nothing about an unreaped child.
+            Registered::NoSuchProcess => return,
+            Registered::Unavailable => {}
         }
         // No notification available (for example a kernel without pidfds): poll.
         while !self.gone() {
@@ -782,6 +786,14 @@ struct ExitQueue {
 }
 
 #[cfg(target_vendor = "apple")]
+enum Registered {
+    Queue(ExitQueue),
+    /// No live process has the number: it exited, reaped or not.
+    NoSuchProcess,
+    Unavailable,
+}
+
+#[cfg(target_vendor = "apple")]
 struct QueueFd(nix::sys::event::Kqueue);
 
 #[cfg(target_vendor = "apple")]
@@ -794,9 +806,11 @@ impl AsRawFd for QueueFd {
 
 #[cfg(target_vendor = "apple")]
 impl ExitQueue {
-    fn register(pid: u32) -> Option<Self> {
+    fn register(pid: u32) -> Registered {
         use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
-        let queue = Kqueue::new().ok()?;
+        let Ok(queue) = Kqueue::new() else {
+            return Registered::Unavailable;
+        };
         let change = KEvent::new(
             pid as usize,
             EventFilter::EVFILT_PROC,
@@ -805,12 +819,16 @@ impl ExitQueue {
             0,
             0,
         );
-        // ESRCH here means it already exited; the liveness loop then sees that at once.
-        queue.kevent(&[change], &mut [], None).ok()?;
+        match queue.kevent(&[change], &mut [], None) {
+            Ok(_) => {}
+            Err(Errno::ESRCH) => return Registered::NoSuchProcess,
+            Err(_) => return Registered::Unavailable,
+        }
         let queue =
-            tokio::io::unix::AsyncFd::with_interest(QueueFd(queue), tokio::io::Interest::READABLE)
-                .ok()?;
-        Some(Self { queue })
+            tokio::io::unix::AsyncFd::with_interest(QueueFd(queue), tokio::io::Interest::READABLE);
+        queue.map_or(Registered::Unavailable, |queue| {
+            Registered::Queue(Self { queue })
+        })
     }
 
     /// Resolves true once the exit event arrives (false if the queue failed).

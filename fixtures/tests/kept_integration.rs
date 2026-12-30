@@ -186,6 +186,34 @@ async fn a_kept_process_outlives_its_owner_and_is_adopted_by_the_next() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn a_runtime_that_closes_at_once_leaves_the_exit_to_the_next() {
+    let dir = scratch("runtimes");
+    let on_its_own_runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let started = on_its_own_runtime().block_on(async {
+        let spec = KeptSpec::new(name("runtimes"), sleeper());
+        kept(&dir).start(spec).await.unwrap()
+    });
+    let pid = started.os_pid();
+    started.release();
+    // Adopting is the last thing this runtime does, so it closes before the exit
+    // watcher it was given has run at all.
+    let adopted = on_its_own_runtime().block_on(kept(&dir).adopt(&name("runtimes")));
+    adopted.unwrap().unwrap().release();
+    let ended = on_its_own_runtime().block_on(async {
+        let adopted = kept(&dir).adopt(&name("runtimes")).await.unwrap().unwrap();
+        adopted.terminate(quick()).await
+    });
+    assert_eq!(ended.outcome, TerminationOutcome::GracefulSuccess);
+    assert!(!running(pid));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn an_owner_that_dies_before_the_gate_opens_leaves_nothing_running() {
     let dir = scratch("gate");
